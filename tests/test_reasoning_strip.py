@@ -4,6 +4,8 @@ import importlib.util
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("reasoning_strip", ROOT / "__init__.py")
 rs = importlib.util.module_from_spec(spec)
@@ -276,3 +278,79 @@ def test_non_dict_messages_items_skipped():
     msgs = out["request"]["messages"]
     assert msgs[1] == "junk"
     assert "reasoning_content" not in msgs[2]
+
+
+# ------------------------------------------------------------------ savings accounting
+
+class RecordingCtx(FakeCtx):
+    def __init__(self, **settings):
+        super().__init__(**settings)
+        self.commands = {}
+        self.middleware = []
+
+    def register_command(self, name, handler, description=""):
+        self.commands[name] = handler
+
+    def register_middleware(self, kind, callback):
+        self.middleware.append((kind, callback))
+
+
+@pytest.fixture
+def clean_savings():
+    rs._saved_tokens.clear()
+    yield rs._saved_tokens
+    rs._saved_tokens.clear()
+
+
+def test_register_wires_middleware_and_command(clean_savings):
+    ctx = RecordingCtx()
+    rs._ctx = ctx
+    rs.register(ctx)
+    assert ("llm_request", rs.strip_reasoning) in ctx.middleware
+    assert "reasoning-saved" in ctx.commands
+
+
+def test_savings_accumulate_per_session(clean_savings):
+    make_ctx()
+    req = two_turn_chat()
+    rs.strip_reasoning(request=req, session_id="sess-a")
+    rs.strip_reasoning(request=req, session_id="sess-a")
+    rs.strip_reasoning(request=req, session_id="sess-b")
+    assert "sess-a" in clean_savings and "sess-b" in clean_savings
+    cum_a, last_a = clean_savings["sess-a"]
+    assert cum_a > last_a > 0  # two strips: cumulative grows, "last" is one strip's worth
+    assert clean_savings["sess-b"][0] == last_a  # same payload, same per-strip savings
+
+
+def test_no_savings_recorded_without_strip(clean_savings):
+    make_ctx()
+    assert rs.strip_reasoning(request={"messages": [{"role": "user", "content": "q"}]}, session_id="s") is None
+    assert clean_savings == {}
+
+
+def test_savings_ignored_without_session_id(clean_savings):
+    make_ctx()
+    rs.strip_reasoning(request=two_turn_chat())
+    assert clean_savings == {}
+
+
+def test_command_reports_saved(clean_savings):
+    make_ctx()
+    rs.strip_reasoning(request=two_turn_chat(), session_id="local-abcdef123456")
+    out = rs._reasoning_saved_command("")
+    assert "tokens smaller RIGHT NOW" in out
+    assert "abcdef123456" in out
+    assert "cumulative" in out
+
+
+def test_command_empty(clean_savings):
+    make_ctx()
+    out = rs._reasoning_saved_command("")
+    assert "no reasoning stripped yet" in out
+
+
+def test_command_off_when_killed(monkeypatch, clean_savings):
+    monkeypatch.setenv("REASONING_STRIP_DISABLE", "1")
+    make_ctx()
+    rs._saved_tokens["s"] = (100, 50)
+    assert "OFF" in rs._reasoning_saved_command("")

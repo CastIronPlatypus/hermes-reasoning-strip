@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from typing import Any, Optional
 
 logger = logging.getLogger("hermes.plugins.reasoning-strip")
@@ -60,6 +61,14 @@ TURN_START_ROLES: frozenset[str] = frozenset({"user", "developer"})
 REASONING_ITEM_TYPES: frozenset[str] = frozenset({"reasoning"})
 
 _ctx: Any = None  # PluginContext, set in register()
+
+# Per-session savings estimates keyed by session_id: (cumulative wire tokens saved,
+# tokens saved by the most recent strip = what the context would carry without the plugin).
+# Filled by the middleware (which sees both the original and stripped payloads) and read by
+# the /reasoning-saved command. Best-effort estimates, reset on process restart — a display
+# aid, not a billing figure.
+_saved_tokens: dict[str, tuple[int, int]] = {}
+_saved_lock = threading.Lock()
 
 
 # --------------------------------------------------------------------------- settings
@@ -231,6 +240,69 @@ def _strip_input_payload(request: dict[str, Any], strip_keys: tuple[str, ...], s
     return new_request
 
 
+def _payload_tokens(request: dict[str, Any]) -> Optional[int]:
+    """Rough token size of a payload's message list, for the savings estimate. Uses Hermes'
+    own estimator when importable; falls back to chars/4. Returns None when there is no
+    messages/input list to measure."""
+    messages = request.get("messages") if isinstance(request.get("messages"), list) else request.get("input")
+    if not isinstance(messages, list):
+        return None
+    try:
+        from agent.model_metadata import estimate_messages_tokens_rough
+
+        return int(estimate_messages_tokens_rough(messages))
+    except Exception:
+        total = 0
+        for msg in messages:
+            if isinstance(msg, dict):
+                content = msg.get("content")
+                if isinstance(content, str):
+                    total += len(content)
+                for key in DEFAULT_STRIP_KEYS:
+                    value = msg.get(key)
+                    if isinstance(value, str):
+                        total += len(value)
+        return total // 4
+
+
+def _record_savings(session_id: str, saved: int) -> None:
+    if not session_id or saved <= 0:
+        return
+    with _saved_lock:
+        cumulative, _ = _saved_tokens.get(session_id, (0, 0))
+        _saved_tokens[session_id] = (cumulative + saved, saved)
+
+
+def _format_tokens(n: int) -> str:
+    return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+
+
+def _reasoning_saved_command(raw_args: str = "") -> Optional[str]:
+    """``/reasoning-saved``: report the estimated tokens this plugin has kept out of the wire."""
+    if not _enabled():
+        return "reasoning-strip is currently OFF (kill switch active) — nothing is being stripped."
+    with _saved_lock:
+        snapshot = dict(_saved_tokens)
+    if not snapshot:
+        return ("reasoning-strip: no reasoning stripped yet this process lifetime.\n"
+                "Reasoning from completed turns is stripped from every outgoing request; "
+                "the figure appears after the first turn that carries prior-turn reasoning.")
+    total_cumulative = sum(v[0] for v in snapshot.values())
+    total_last = sum(v[1] for v in snapshot.values())
+    lines = [
+        f"reasoning-strip: context is ~{_format_tokens(total_last)} tokens smaller RIGHT NOW "
+        f"(reasoning kept out of the current request payloads)",
+        f"cumulative ~{_format_tokens(total_cumulative)} tokens kept off the wire across all requests "
+        f"(estimates, this process lifetime):",
+    ]
+    for sid, (cumulative, last) in sorted(snapshot.items(), key=lambda kv: -kv[1][1])[:10]:
+        short = sid.replace("local-", "")[:12]
+        lines.append(f"  now {_format_tokens(last):>7} | cumulative {_format_tokens(cumulative):>8}  {short}")
+    settings = _settings()
+    lines.append(f"mode: strip_current_turn={settings['strip_current_turn']}, keys={', '.join(settings['strip_keys'])}")
+    return "\n".join(lines)
+
+
 def strip_reasoning(request: Any = None, **context: Any) -> Optional[dict[str, Any]]:
     """The ``llm_request`` middleware callback. Returns ``{"request": ...}`` when the payload
     changed, ``None`` otherwise. Never raises: the request goes out unmodified on any error."""
@@ -245,6 +317,13 @@ def strip_reasoning(request: Any = None, **context: Any) -> Optional[dict[str, A
             new_request = _strip_input_payload(request, strip_keys, strip_current)
         if new_request is None:
             return None
+        try:
+            before = _payload_tokens(request)
+            after = _payload_tokens(new_request)
+            if before is not None and after is not None and before > after:
+                _record_savings(str(context.get("session_id") or ""), before - after)
+        except Exception:
+            pass  # savings accounting is display-only; never let it affect the request
         return {"request": new_request, "source": "reasoning-strip"}
     except Exception:  # pragma: no cover - fail open, the core also catches, but don't rely on it
         logger.debug("reasoning-strip: middleware failed; request goes out unmodified", exc_info=True)
@@ -258,4 +337,12 @@ def register(ctx: Any) -> None:
     global _ctx
     _ctx = ctx
     ctx.register_middleware("llm_request", strip_reasoning)
+    try:
+        ctx.register_command(
+            "reasoning-saved",
+            _reasoning_saved_command,
+            description="Show how many context tokens reasoning-strip has kept out of the wire",
+        )
+    except Exception:
+        logger.debug("reasoning-strip: /reasoning-saved command registration failed", exc_info=True)
     logger.debug("reasoning-strip: registered llm_request middleware")

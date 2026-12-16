@@ -40,6 +40,19 @@ hermes plugins enable reasoning-strip
 Then start a new session (or restart the gateway). Per profile: run the install once per
 profile you want it in (`HERMES_HOME=<profile-dir> hermes plugins install ...`).
 
+## Slash command: `/reasoning-saved`
+
+Type `/reasoning-saved` in any session (CLI, TUI, Desktop, messaging) to see what the
+plugin has saved, per session:
+
+- **now** — how much smaller the current request payloads are (the reasoning kept out of
+  the conversation right now)
+- **cumulative** — total estimated tokens kept off the wire across all requests since the
+  gateway process started
+
+Figures are estimates (this process's lifetime); the middleware measures the original and
+stripped payloads on every request and never lets an accounting error affect the request.
+
 ## Settings
 
 Desktop: Capabilities → Plugins → Reasoning Strip. Or
