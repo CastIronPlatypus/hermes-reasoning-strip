@@ -1,0 +1,42 @@
+name: reasoning-strip
+label: Reasoning Strip
+kind: standalone
+version: 1.0.0
+author: CastIronPlatypus
+license: MIT
+homepage: https://github.com/CastIronPlatypus/hermes-reasoning-strip
+description: >
+  Keeps reasoning/thinking visible in chat but stops replaying reasoning tokens from
+  completed turns back to the model. A provider-agnostic llm_request middleware strips
+  reasoning carriers (reasoning_content, reasoning, reasoning_details,
+  codex_reasoning_items, Anthropic thinking blocks, Responses API reasoning items) from
+  past-turn messages of every outgoing request, so high reasoning settings stop eating the
+  context window. The in-flight turn is left untouched, so providers that need a
+  reasoning echo mid-tool-loop keep working. The context meter is provider-usage based,
+  so it stops counting stripped reasoning automatically. Fails open: any error sends the
+  request unmodified.
+tags: [context, tokens, reasoning, cost]
+provides_tools: []
+provides_hooks: []
+provides_middleware: [llm_request]
+
+config_schema:
+  strip_current_turn:
+    type: bool
+    label: Also strip the in-flight turn
+    description: >
+      Off (default): reasoning from completed turns is stripped; the in-flight turn keeps
+      its reasoning, so providers that require a reasoning echo mid-tool-loop keep working.
+      On: reasoning is stripped from every assistant message of every request (maximum
+      savings; may break echo-dependent providers such as some DeepSeek/R1 routers).
+    default: false
+  strip_keys:
+    type: list
+    label: Assistant reasoning keys to strip
+    description: >
+      Top-level assistant message keys removed from past turns, e.g. reasoning_content,
+      reasoning, reasoning_details, codex_reasoning_items. Structural carriers (Anthropic
+      thinking/redacted_thinking content blocks and Responses API reasoning items) are
+      always stripped and are not controlled by this list. Compaction checkpoints are
+      never stripped.
+    default: ["reasoning_content", "reasoning", "reasoning_details", "codex_reasoning_items"]
